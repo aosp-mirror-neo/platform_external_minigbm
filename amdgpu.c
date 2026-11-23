@@ -28,6 +28,12 @@
 #define DRI_PATH STRINGIZE(DRI_DRIVER_DIR/radeonsi_dri.so)
 // clang-format on
 
+static const char *const dri_library_paths[] = {
+	"/usr/lib64/libgallium_dri.so",
+	"/usr/lib/libgallium_dri.so",
+	DRI_PATH,
+};
+
 #define TILE_TYPE_LINEAR 0
 /* We decide a modifier and then use DRI to manage allocation */
 #define TILE_TYPE_DRI_MODIFIER 1
@@ -351,9 +357,13 @@ static void amdgpu_preload(bool load)
 {
 	static void *handle;
 
-	if (load && !handle)
-		handle = dri_dlopen(DRI_PATH);
-	else if (!load && handle) {
+	if (load && !handle) {
+		for (size_t i = 0; i < ARRAY_SIZE(dri_library_paths); i++) {
+			handle = dri_dlopen(dri_library_paths[i]);
+			if (handle)
+				break;
+		}
+	} else if (!load && handle) {
 		dri_dlclose(handle);
 		handle = NULL;
 	}
@@ -387,7 +397,11 @@ static int amdgpu_init(struct driver *drv)
 		return -ENODEV;
 	}
 
-	priv->dri = dri_init(drv, DRI_PATH, "radeonsi");
+	for (size_t i = 0; i < ARRAY_SIZE(dri_library_paths); i++) {
+		priv->dri = dri_init(drv, dri_library_paths[i], "radeonsi");
+		if (priv->dri)
+			break;
+	}
 	if (!priv->dri) {
 		free(priv);
 		drv->priv = NULL;
