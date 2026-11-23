@@ -27,6 +27,24 @@
 #include "GL/internal/dri_interface.h"
 #undef GL_GLEXT_LEGACY
 
+#if defined(__has_include)
+#if __has_include(<GL/internal/dri_minigbm_interface.h>)
+#include <GL/internal/dri_minigbm_interface.h>
+#define HAVE_DRI_MINIGBM_INTERFACE 1
+#define MINIGBM_DRI_INTERFACE_VERSION 1u
+#define MINIGBM_DRI_MESA_VERSION DRI_MINIGBM_MESA_VERSION_ENCODE(26, 1, 8)
+
+#if !defined(DRI_MINIGBM_INTERFACE_VERSION) ||                                                     \
+    DRI_MINIGBM_INTERFACE_VERSION != MINIGBM_DRI_INTERFACE_VERSION
+#error "GL/internal/dri_minigbm_interface.h ABI version mismatch with MINIGBM_DRI_INTERFACE_VERSION"
+#endif
+
+#ifndef DRI_MINIGBM_MESA_VERSION_ENCODE
+#error "GL/internal/dri_minigbm_interface.h is missing DRI_MINIGBM_MESA_VERSION_ENCODE"
+#endif
+#endif
+#endif
+
 struct dri_driver {
 	int fd;
 	void *driver_handle;
@@ -38,6 +56,12 @@ struct dri_driver {
 	const __DRIimageExtension *image_extension;
 	const __DRI2flushExtension *flush_extension;
 	const __DRIconfig **configs;
+#ifdef HAVE_DRI_MINIGBM_INTERFACE
+	__DRIcoreExtension minigbm_core_extension;
+	__DRIdri2Extension minigbm_dri2_extension;
+	__DRIimageExtension minigbm_image_extension;
+	__DRI2flushExtension minigbm_flush_extension;
+#endif
 };
 
 static const struct {
@@ -68,6 +92,79 @@ static int drm_format_to_dri_format(uint32_t drm_format)
 
 	return 0;
 }
+
+#ifdef HAVE_DRI_MINIGBM_INTERFACE
+/*
+ * Returns 1 when dri_minigbm_interface matches both ABI and Mesa versions and
+ * provides all required entrypoints, 0 when the loaded driver predates
+ * dri_minigbm_interface (symbol absent), or -EINVAL when the symbol is present
+ * with an incompatible version or missing required callbacks.
+ */
+static int init_minigbm_interface(struct dri_driver *dri)
+{
+	dri_minigbm_get_interface_fn get_iface =
+	    dlsym(dri->driver_handle, DRI_MINIGBM_GET_INTERFACE_SYMBOL);
+	if (!get_iface)
+		return 0;
+
+	const struct dri_minigbm_interface *api =
+	    get_iface(MINIGBM_DRI_INTERFACE_VERSION, MINIGBM_DRI_MESA_VERSION);
+	if (!api) {
+		drv_loge("dri_minigbm_interface rejected requested ABI v%u, Mesa %u.%u.%u\n",
+			 MINIGBM_DRI_INTERFACE_VERSION,
+			 DRI_MINIGBM_MESA_VERSION_MAJOR(MINIGBM_DRI_MESA_VERSION),
+			 DRI_MINIGBM_MESA_VERSION_MINOR(MINIGBM_DRI_MESA_VERSION),
+			 DRI_MINIGBM_MESA_VERSION_PATCH(MINIGBM_DRI_MESA_VERSION));
+		return -EINVAL;
+	}
+
+	if (api->abi_version != MINIGBM_DRI_INTERFACE_VERSION ||
+	    api->mesa_version != MINIGBM_DRI_MESA_VERSION) {
+		drv_loge("dri_minigbm_interface version mismatch (expected ABI v%u, Mesa "
+			 "%u.%u.%u; got ABI v%u, Mesa %u.%u.%u)\n",
+			 MINIGBM_DRI_INTERFACE_VERSION,
+			 DRI_MINIGBM_MESA_VERSION_MAJOR(MINIGBM_DRI_MESA_VERSION),
+			 DRI_MINIGBM_MESA_VERSION_MINOR(MINIGBM_DRI_MESA_VERSION),
+			 DRI_MINIGBM_MESA_VERSION_PATCH(MINIGBM_DRI_MESA_VERSION), api->abi_version,
+			 DRI_MINIGBM_MESA_VERSION_MAJOR(api->mesa_version),
+			 DRI_MINIGBM_MESA_VERSION_MINOR(api->mesa_version),
+			 DRI_MINIGBM_MESA_VERSION_PATCH(api->mesa_version));
+		return -EINVAL;
+	}
+
+	if (!api->destroy_screen || !api->destroy_context || !api->create_new_screen2 ||
+	    !api->create_new_context || !api->flush_with_flags || !api->create_image ||
+	    !api->create_image_from_fds || !api->from_planar || !api->destroy_image ||
+	    !api->query_image || !api->map_image || !api->unmap_image) {
+		drv_loge("dri_minigbm_interface is missing required function pointers\n");
+		return -EINVAL;
+	}
+
+	dri->minigbm_core_extension.destroyScreen = api->destroy_screen;
+	dri->minigbm_core_extension.destroyContext = api->destroy_context;
+	dri->minigbm_dri2_extension.createNewScreen2 = api->create_new_screen2;
+	dri->minigbm_dri2_extension.createNewContext = api->create_new_context;
+	dri->minigbm_flush_extension.flush_with_flags = api->flush_with_flags;
+	dri->minigbm_image_extension.createImage = api->create_image;
+	dri->minigbm_image_extension.createImageWithModifiers = api->create_image_with_modifiers;
+	dri->minigbm_image_extension.createImageFromFds = api->create_image_from_fds;
+	dri->minigbm_image_extension.createImageFromDmaBufs2 = api->create_image_from_dma_bufs2;
+	dri->minigbm_image_extension.fromPlanar = api->from_planar;
+	dri->minigbm_image_extension.destroyImage = api->destroy_image;
+	dri->minigbm_image_extension.queryImage = api->query_image;
+	dri->minigbm_image_extension.mapImage = api->map_image;
+	dri->minigbm_image_extension.unmapImage = api->unmap_image;
+	dri->minigbm_image_extension.queryDmaBufModifiers = api->query_dma_buf_modifiers;
+	dri->minigbm_image_extension.queryDmaBufFormatModifierAttribs =
+	    api->query_dma_buf_format_modifier_attribs;
+
+	dri->core_extension = &dri->minigbm_core_extension;
+	dri->dri2_extension = &dri->minigbm_dri2_extension;
+	dri->image_extension = &dri->minigbm_image_extension;
+	dri->flush_extension = &dri->minigbm_flush_extension;
+	return 1;
+}
+#endif
 
 static bool lookup_extension(const __DRIextension *const *extensions, const char *name,
 			     int min_version, const __DRIextension **dst)
@@ -186,6 +283,7 @@ struct dri_driver *dri_init(struct driver *drv, const char *dri_so_path, const c
 	char fname[128];
 	const __DRIextension **(*get_extensions)();
 	const __DRIextension *loader_extensions[] = { &use_invalidate.base, NULL };
+	bool use_minigbm_api = false;
 
 	struct dri_driver *dri = calloc(1, sizeof(*dri));
 	if (!dri)
@@ -204,23 +302,33 @@ struct dri_driver *dri_init(struct driver *drv, const char *dri_so_path, const c
 	if (!dri->driver_handle)
 		goto close_dri_fd;
 
-	snprintf(fname, sizeof(fname), __DRI_DRIVER_GET_EXTENSIONS "_%s", driver_suffix);
-	get_extensions = dlsym(dri->driver_handle, fname);
-	if (!get_extensions)
-		goto free_handle;
+#ifdef HAVE_DRI_MINIGBM_INTERFACE
+	{
+		int ret = init_minigbm_interface(dri);
+		if (ret < 0)
+			goto free_handle;
+		use_minigbm_api = (ret > 0);
+	}
+#endif
+	if (!use_minigbm_api) {
+		snprintf(fname, sizeof(fname), __DRI_DRIVER_GET_EXTENSIONS "_%s", driver_suffix);
+		get_extensions = dlsym(dri->driver_handle, fname);
+		if (!get_extensions)
+			goto free_handle;
 
-	dri->extensions = get_extensions();
-	if (!dri->extensions)
-		goto free_handle;
+		dri->extensions = get_extensions();
+		if (!dri->extensions)
+			goto free_handle;
 
-	if (!lookup_extension(dri->extensions, __DRI_CORE, 2,
-			      (const __DRIextension **)&dri->core_extension))
-		goto free_handle;
+		if (!lookup_extension(dri->extensions, __DRI_CORE, 2,
+				      (const __DRIextension **)&dri->core_extension))
+			goto free_handle;
 
-	/* Version 4 for createNewScreen2 */
-	if (!lookup_extension(dri->extensions, __DRI_DRI2, 4,
-			      (const __DRIextension **)&dri->dri2_extension))
-		goto free_handle;
+		/* Version 4 for createNewScreen2 */
+		if (!lookup_extension(dri->extensions, __DRI_DRI2, 4,
+				      (const __DRIextension **)&dri->dri2_extension))
+			goto free_handle;
+	}
 
 	dri->device = dri->dri2_extension->createNewScreen2(0, dri->fd, loader_extensions,
 							    dri->extensions, &dri->configs, NULL);
@@ -233,13 +341,15 @@ struct dri_driver *dri_init(struct driver *drv, const char *dri_so_path, const c
 	if (!dri->context)
 		goto free_screen;
 
-	if (!lookup_extension(dri->core_extension->getExtensions(dri->device), __DRI_IMAGE, 12,
-			      (const __DRIextension **)&dri->image_extension))
-		goto free_context;
+	if (!use_minigbm_api) {
+		if (!lookup_extension(dri->core_extension->getExtensions(dri->device), __DRI_IMAGE,
+				      12, (const __DRIextension **)&dri->image_extension))
+			goto free_context;
 
-	if (!lookup_extension(dri->core_extension->getExtensions(dri->device), __DRI2_FLUSH, 4,
-			      (const __DRIextension **)&dri->flush_extension))
-		goto free_context;
+		if (!lookup_extension(dri->core_extension->getExtensions(dri->device), __DRI2_FLUSH,
+				      4, (const __DRIextension **)&dri->flush_extension))
+			goto free_context;
+	}
 
 	return dri;
 
