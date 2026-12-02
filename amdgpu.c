@@ -719,8 +719,15 @@ static void *amdgpu_map_bo(struct bo *bo, struct vma *vma, uint32_t map_flags)
 	struct amdgpu_linear_vma_priv *priv = NULL;
 	struct amdgpu_priv *drv_priv = bo->drv->priv;
 
-	if (bo->priv)
+	if (bo->priv) {
+		/* We are expected to map the entire bo but dri_bo_map can
+		 * only map a single plane. This should never happen unless
+		 * the bo is imported from a forged drv_import_fd_data.
+		 */
+		if (drv_num_planes_from_format(bo->meta.format) != 1)
+			return MAP_FAILED;
 		return dri_bo_map(drv_priv->dri, bo, vma, 0, map_flags);
+	}
 
 	gem_op.handle = handle;
 	gem_op.op = AMDGPU_GEM_OP_GET_GEM_CREATE_INFO;
