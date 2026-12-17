@@ -51,6 +51,7 @@ struct xe_device {
 	struct modifier_support_t modifier;
 	int32_t num_fences_avail;
 	bool has_mmap_offset;
+	bool has_clflushopt;
 };
 
 static void xe_info_from_device_id(struct xe_device *xe)
@@ -457,6 +458,7 @@ static int xe_init(struct driver *drv)
 		return -errno;
 	}
 
+	xe->has_clflushopt = drv_cpu_has_clflushopt();
 	drv->priv = xe;
 
 	return xe_add_combinations(drv);
@@ -830,28 +832,42 @@ static void *xe_bo_map(struct bo *bo, struct vma *vma, uint32_t map_flags)
 
 #define XE_CACHELINE_SIZE 64
 #define XE_CACHELINE_MASK (XE_CACHELINE_SIZE - 1)
-static void xe_clflush(void *start, size_t size)
+static void xe_clflush_range(void *p, void *end)
+{
+	while (p < end) {
+		__builtin_ia32_clflush(p);
+		p = (void *)((uintptr_t)p + XE_CACHELINE_SIZE);
+	}
+}
+
+__attribute__((target("clflushopt"))) static void xe_clflushopt_range(void *p, void *end)
+{
+	while (p < end) {
+		__builtin_ia32_clflushopt(p);
+		p = (void *)((uintptr_t)p + XE_CACHELINE_SIZE);
+	}
+}
+
+static void xe_clflush(bool has_clflushopt, void *start, size_t size)
 {
 	/* copy of i915_clflush() */
 	void *p = (void *)(((uintptr_t)start) & ~XE_CACHELINE_MASK);
 	void *end = (void *)((uintptr_t)start + size);
 
 	__builtin_ia32_mfence();
-	while (p < end) {
-#if defined(__CLFLUSHOPT__)
-		__builtin_ia32_clflushopt(p);
-#else
-		__builtin_ia32_clflush(p);
-#endif
-		p = (void *)((uintptr_t)p + XE_CACHELINE_SIZE);
-	}
+	if (has_clflushopt)
+		xe_clflushopt_range(p, end);
+	else
+		xe_clflush_range(p, end);
 	__builtin_ia32_mfence();
 }
 
 static int xe_bo_flush(struct bo *bo, struct mapping *mapping)
 {
+	struct xe_device *xe = bo->drv->priv;
+
 	if (bo->meta.tiling == XE_TILING_NONE) {
-		xe_clflush(mapping->vma->addr, mapping->vma->length);
+		xe_clflush(xe->has_clflushopt, mapping->vma->addr, mapping->vma->length);
 	}
 
 	return 0;

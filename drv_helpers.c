@@ -17,6 +17,10 @@
 #include <unistd.h>
 #include <xf86drm.h>
 
+#if defined(__i386__) || defined(__x86_64__)
+#include <cpuid.h>
+#endif
+
 #ifdef __ANDROID__
 #include <cutils/properties.h>
 #endif
@@ -757,6 +761,22 @@ void drv_resolve_format_and_use_flags_helper(struct driver *drv, uint32_t format
 	default:
 		break;
 	}
+}
+
+bool drv_cpu_has_clflushopt(void)
+{
+#if defined(__CLFLUSHOPT__)
+	return true;
+#elif defined(__i386__) || defined(__x86_64__)
+	unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+
+	if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx))
+		return false;
+
+	return (ebx & bit_CLFLUSHOPT) != 0;
+#else
+	return false;
+#endif
 }
 
 const char *drv_get_os_option(const char *name)

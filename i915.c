@@ -64,6 +64,7 @@ struct i915_device {
 	bool is_mtl_or_newer;
 	int32_t num_fences_avail;
 	bool has_mmap_offset;
+	bool has_clflushopt;
 };
 
 static void i915_info_from_device_id(struct i915_device *i915)
@@ -413,20 +414,32 @@ static int i915_align_dimensions(struct bo *bo, uint32_t format, uint32_t tiling
 	return 0;
 }
 
-static void i915_clflush(void *start, size_t size)
+static void i915_clflush_range(void *p, void *end)
+{
+	while (p < end) {
+		__builtin_ia32_clflush(p);
+		p = (void *)((uintptr_t)p + I915_CACHELINE_SIZE);
+	}
+}
+
+__attribute__((target("clflushopt"))) static void i915_clflushopt_range(void *p, void *end)
+{
+	while (p < end) {
+		__builtin_ia32_clflushopt(p);
+		p = (void *)((uintptr_t)p + I915_CACHELINE_SIZE);
+	}
+}
+
+static void i915_clflush(bool has_clflushopt, void *start, size_t size)
 {
 	void *p = (void *)(((uintptr_t)start) & ~I915_CACHELINE_MASK);
 	void *end = (void *)((uintptr_t)start + size);
 
 	__builtin_ia32_mfence();
-	while (p < end) {
-#if defined(__CLFLUSHOPT__)
-		__builtin_ia32_clflushopt(p);
-#else
-		__builtin_ia32_clflush(p);
-#endif
-		p = (void *)((uintptr_t)p + I915_CACHELINE_SIZE);
-	}
+	if (has_clflushopt)
+		i915_clflushopt_range(p, end);
+	else
+		i915_clflush_range(p, end);
 	__builtin_ia32_mfence();
 }
 
@@ -484,6 +497,7 @@ static int i915_init(struct driver *drv)
 		return -EINVAL;
 	}
 	i915->has_mmap_offset = (val >= 4);
+	i915->has_clflushopt = drv_cpu_has_clflushopt();
 
 	if (i915->graphics_version >= 12)
 		i915->has_hw_protection = 1;
@@ -1043,7 +1057,7 @@ static int i915_bo_flush(struct bo *bo, struct mapping *mapping)
 {
 	struct i915_device *i915 = bo->drv->priv;
 	if (!i915->has_llc && bo->meta.tiling == I915_TILING_NONE)
-		i915_clflush(mapping->vma->addr, mapping->vma->length);
+		i915_clflush(i915->has_clflushopt, mapping->vma->addr, mapping->vma->length);
 
 	return 0;
 }

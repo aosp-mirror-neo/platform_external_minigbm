@@ -56,6 +56,7 @@ bool drv_has_modifier(const uint64_t *list, uint32_t count, uint64_t modifier);
 void drv_resolve_format_and_use_flags_helper(struct driver *drv, uint32_t format,
 					     uint64_t use_flags, uint32_t *out_format,
 					     uint64_t *out_use_flags);
+bool drv_cpu_has_clflushopt(void);
 
 /*
  * Get an option. Should return NULL if specified option is not set.
